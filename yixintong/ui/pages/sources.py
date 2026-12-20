@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QHBoxLayout,
@@ -11,16 +12,20 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
-    QAbstractItemView,
 )
 
 from yixintong.core import db
-from yixintong.ui.widgets import Card, PageHeader, format_time, muted_label
+from yixintong.ui.widgets import (
+    Card,
+    NumberStepper,
+    PageHeader,
+    format_time,
+    muted_label,
+)
 
 
 class SourcesPage(QWidget):
@@ -42,7 +47,10 @@ class SourcesPage(QWidget):
         header.add_action(self.refresh_all_btn)
         outer.addWidget(header)
 
-        self.source_card = Card("中标信息来源", "勾选启用；双击或选中某行后可单独刷新/补录该来源")
+        self.source_card = Card(
+            "中标信息来源",
+            "覆盖政府采购结果、政府采购合同、工程建设结果及湖北政采官网多个公开渠道，跨来源自动去重",
+        )
         self.source_table = QTableWidget(0, 6)
         self.source_table.setHorizontalHeaderLabels(
             ["启用", "数据源", "获取方式", "上次成功", "上次新增", "状态 / 提示"]
@@ -52,28 +60,33 @@ class SourcesPage(QWidget):
         self.source_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.source_table.setAlternatingRowColors(True)
         self.source_table.setShowGrid(False)
+        self.source_table.setWordWrap(False)
         self.source_table.verticalHeader().setVisible(False)
-        self.source_table.verticalHeader().setDefaultSectionSize(34)
+        self.source_table.verticalHeader().setDefaultSectionSize(38)
         header_view = self.source_table.horizontalHeader()
         header_view.setSectionResizeMode(0, QHeaderView.Fixed)
-        self.source_table.setColumnWidth(0, 52)
-        self.source_table.setColumnWidth(2, 260)
-        self.source_table.setColumnWidth(3, 140)
+        self.source_table.setColumnWidth(0, 50)
+        header_view.setSectionResizeMode(1, QHeaderView.Fixed)
+        self.source_table.setColumnWidth(1, 360)
+        header_view.setSectionResizeMode(2, QHeaderView.Fixed)
+        self.source_table.setColumnWidth(2, 150)
+        header_view.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.source_table.setColumnWidth(3, 135)
+        header_view.setSectionResizeMode(4, QHeaderView.Fixed)
         self.source_table.setColumnWidth(4, 70)
-        header_view.setSectionResizeMode(1, QHeaderView.Interactive)
-        self.source_table.setColumnWidth(1, 250)
-        header_view.setSectionResizeMode(2, QHeaderView.Interactive)
-        header_view.setSectionResizeMode(3, QHeaderView.Interactive)
-        header_view.setSectionResizeMode(4, QHeaderView.Interactive)
         header_view.setSectionResizeMode(5, QHeaderView.Stretch)
         self.source_table.itemChanged.connect(self._on_item_changed)
+        self.source_table.cellDoubleClicked.connect(lambda *_: self._refresh_selected())
         self.source_card.body().addWidget(self.source_table)
 
         source_actions = QHBoxLayout()
+        source_actions.setSpacing(8)
         self.refresh_selected_btn = QPushButton("刷新选中来源")
         self.refresh_selected_btn.clicked.connect(self._refresh_selected)
         self.backfill_btn = QPushButton("全量补录")
-        self.backfill_btn.setToolTip("按历史页逐页补录，首次使用建议执行一次")
+        self.backfill_btn.setToolTip(
+            "按来源历史页逐页补录并自动去重；已选中来源时只补录该来源，未选中时补录全部已启用来源"
+        )
         self.backfill_btn.clicked.connect(self._backfill)
         self.stop_btn = QPushButton("停止刷新")
         self.stop_btn.setEnabled(False)
@@ -81,6 +94,8 @@ class SourcesPage(QWidget):
         source_actions.addWidget(self.refresh_selected_btn)
         source_actions.addWidget(self.backfill_btn)
         source_actions.addWidget(self.stop_btn)
+        self.count_label = muted_label("")
+        source_actions.addWidget(self.count_label)
         source_actions.addStretch(1)
         self.progress_label = muted_label("就绪")
         source_actions.addWidget(self.progress_label)
@@ -89,35 +104,56 @@ class SourcesPage(QWidget):
 
         settings_card = Card("刷新设置", "修改后点击保存，立即生效")
         form = QHBoxLayout()
-        form.setSpacing(12)
+        form.setSpacing(10)
         self.auto_checkbox = QCheckBox("开启自动刷新")
         form.addWidget(self.auto_checkbox)
         form.addWidget(muted_label("刷新间隔"))
         self.interval_combo = QComboBox()
-        for minutes, label in ((15, "每 15 分钟"), (30, "每 30 分钟"), (60, "每 1 小时"), (180, "每 3 小时"), (360, "每 6 小时")):
+        self.interval_combo.setMinimumWidth(112)
+        for minutes, label in (
+            (15, "每 15 分钟"),
+            (30, "每 30 分钟"),
+            (60, "每 1 小时"),
+            (180, "每 3 小时"),
+            (360, "每 6 小时"),
+        ):
             self.interval_combo.addItem(label, minutes)
         form.addWidget(self.interval_combo)
         form.addWidget(muted_label("增量页数"))
-        self.pages_spin = QSpinBox()
-        self.pages_spin.setRange(1, 20)
-        self.pages_spin.setToolTip("每次增量刷新每个来源最多抓取的页数；数值越大越完整，但耗时更长")
-        form.addWidget(self.pages_spin)
-        form.addWidget(muted_label("抓取间隔(毫秒)"))
-        self.delay_spin = QSpinBox()
-        self.delay_spin.setRange(0, 3000)
-        self.delay_spin.setSingleStep(50)
-        self.delay_spin.setToolTip("每次请求之间的等待时间，避免对公开网站造成压力")
-        form.addWidget(self.delay_spin)
+        self.pages_stepper = NumberStepper(
+            minimum=1,
+            maximum=20,
+            value=3,
+            step=1,
+            suffix=" 页",
+        )
+        pages_tip = "每次增量刷新每个来源最多抓取的页数；数值越大越完整，但耗时更长"
+        self.pages_stepper.setToolTip(pages_tip)
+        self.pages_stepper.value_label.setToolTip(pages_tip)
+        form.addWidget(self.pages_stepper)
+        form.addWidget(muted_label("抓取间隔"))
+        self.delay_stepper = NumberStepper(
+            minimum=0,
+            maximum=3000,
+            value=350,
+            step=50,
+            suffix=" ms",
+        )
+        delay_tip = "每次请求之间的等待时间（毫秒），避免对公开网站造成压力"
+        self.delay_stepper.setToolTip(delay_tip)
+        self.delay_stepper.value_label.setToolTip(delay_tip)
+        form.addWidget(self.delay_stepper)
+        form.addStretch(1)
         self.save_settings_btn = QPushButton("保存刷新设置")
         self.save_settings_btn.clicked.connect(self._save_settings)
         form.addWidget(self.save_settings_btn)
-        form.addStretch(1)
         settings_card.body().addLayout(form)
         settings_card.body().addWidget(
             muted_label(
                 "增量刷新：抓取各渠道最新公开中标结果（默认每 1 小时一次）；"
-                "全量补录：逐页补齐历史中标记录，耗时较长，建议首次使用时执行一次。"
-                "仅采集公立医院作为采购人/招标人的中标结果，不保存公告全文和附件。"
+                "全量补录：逐页补齐各来源可获取的历史中标记录，耗时较长，建议首次使用时执行一次。"
+                "所有来源统一仅采集公立医院作为采购人/招标人的中标信息，并按项目、医院、"
+                "中标企业和金额自动去重，不保存公告全文和附件。"
             )
         )
         outer.addWidget(settings_card)
@@ -128,9 +164,7 @@ class SourcesPage(QWidget):
         self.info_label.setObjectName("Muted")
         info_card.body().addWidget(self.info_label)
         info_card.body().addWidget(
-            muted_label(
-                f"独立数据库文件：{self.ctx.paths.db_file}",
-            )
+            muted_label(f"独立数据库文件：{self.ctx.paths.db_file}")
         )
         outer.addWidget(info_card)
         outer.addStretch(1)
@@ -143,26 +177,40 @@ class SourcesPage(QWidget):
         if index < 0:
             index = self.interval_combo.findData(60)
         self.interval_combo.setCurrentIndex(max(0, index))
-        self.pages_spin.setValue(max(1, min(20, int(cfg.incremental_pages or 3))))
-        self.delay_spin.setValue(max(0, min(3000, int(cfg.request_delay_ms or 350))))
+        self.pages_stepper.setValue(max(1, min(20, int(cfg.incremental_pages or 3))))
+        self.delay_stepper.setValue(max(0, min(3000, int(cfg.request_delay_ms or 350))))
 
     def refresh_data(self) -> None:
         self._loading = True
         try:
             self._sources = db.get_source_states(self.ctx.conn)
             self.source_table.setRowCount(len(self._sources))
+            enabled_count = 0
             for row, item in enumerate(self._sources):
+                if item["enabled"]:
+                    enabled_count += 1
                 check_item = QTableWidgetItem()
-                check_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                check_item.setFlags(
+                    Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable
+                )
                 check_item.setCheckState(Qt.Checked if item["enabled"] else Qt.Unchecked)
                 check_item.setData(Qt.UserRole, item["code"])
                 self.source_table.setItem(row, 0, check_item)
-                self.source_table.setItem(row, 1, QTableWidgetItem(item["name"]))
-                method = f"湖北省公共资源交易平台公开接口（{item['category']}）"
-                self.source_table.setItem(row, 2, QTableWidgetItem(method))
+
+                name_item = QTableWidgetItem(item["name"])
+                name_item.setToolTip(item.get("description") or item["name"])
+                self.source_table.setItem(row, 1, name_item)
+
+                method = f"{item.get('fetch_method') or '公开接口'} · {item['category']}"
+                method_item = QTableWidgetItem(method)
+                method_item.setToolTip(item.get("description") or method)
+                self.source_table.setItem(row, 2, method_item)
+
                 last_success = format_time(item.get("last_success_at", ""))
                 self.source_table.setItem(row, 3, QTableWidgetItem(last_success))
-                self.source_table.setItem(row, 4, QTableWidgetItem(str(item.get("last_new_count", 0))))
+                self.source_table.setItem(
+                    row, 4, QTableWidgetItem(str(item.get("last_new_count", 0)))
+                )
                 if item.get("last_error"):
                     status = f"提示：{item['last_error']}"
                 elif item.get("last_success_at"):
@@ -172,10 +220,24 @@ class SourcesPage(QWidget):
                 status_item = QTableWidgetItem(status)
                 status_item.setToolTip(status)
                 self.source_table.setItem(row, 5, status_item)
-            lines = ["当前内置数据来源（均来自湖北省公共资源交易平台公开信息）："]
+            table_height = 44 + max(1, len(self._sources)) * 38
+            self.source_table.setFixedHeight(min(360, table_height))
+            self.count_label.setText(f"已启用 {enabled_count} / {len(self._sources)} 个来源")
+
+            lines = ["当前内置数据来源（均为公开渠道，无需登录）："]
             for item in self._sources:
-                lines.append(f"· {item['name']}：{item['description']}")
-            lines.append("· 获取方式：通过平台公开结果列表接口按页抓取最新公告，解析医院、项目、中标金额与中标企业；不依赖第三方付费接口。")
+                method = item.get("fetch_method") or "公开接口"
+                lines.append(
+                    f"· {item['name']}（{method}）：{item['description']}"
+                )
+            lines.append(
+                "· 去重机制：按「医院 + 项目 + 中标企业 + 中标金额」生成跨来源去重指纹，"
+                "同一中标结果在多个渠道出现时只收录一次，并在刷新结果中显示跳过重复数量。"
+            )
+            lines.append(
+                "· 采集范围：仅保留公立医院作为采购人/招标人的中标记录，提取医院、中标信息和中标企业；"
+                "不采集公告全文、附件、联系人电话等无关内容。"
+            )
             self.info_label.setText("\n".join(lines))
         finally:
             self._loading = False
@@ -188,6 +250,7 @@ class SourcesPage(QWidget):
             return
         enabled = item.checkState() == Qt.Checked
         db.set_source_enabled(self.ctx.conn, str(code), enabled)
+        self.refresh_data()
         self.progress_label.setText(
             f"已{'启用' if enabled else '停用'}数据源：{self._source_name(str(code))}"
         )
@@ -217,7 +280,7 @@ class SourcesPage(QWidget):
         answer = QMessageBox.question(
             self,
             "全量补录",
-            f"将对「{target}」执行历史全量补录，将逐页抓取公开中标结果，可能需要几分钟。\n确认开始吗？",
+            f"将对「{target}」执行历史全量补录，将逐页抓取公开中标信息并自动去重，可能需要几分钟。\n确认开始吗？",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -233,7 +296,6 @@ class SourcesPage(QWidget):
             mode=mode,
             source_codes=source_codes,
             only_enabled=source_codes is None,
-            max_pages=self.pages_spin.value(),
         )
 
     def _stop(self) -> None:
@@ -245,8 +307,8 @@ class SourcesPage(QWidget):
         cfg = self.ctx.config
         cfg.auto_refresh_enabled = self.auto_checkbox.isChecked()
         cfg.refresh_interval_minutes = int(self.interval_combo.currentData() or 60)
-        cfg.incremental_pages = int(self.pages_spin.value())
-        cfg.request_delay_ms = int(self.delay_spin.value())
+        cfg.incremental_pages = int(self.pages_stepper.value())
+        cfg.request_delay_ms = int(self.delay_stepper.value())
         try:
             self.ctx.save_config()
         except Exception as exc:  # noqa: BLE001

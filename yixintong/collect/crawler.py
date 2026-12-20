@@ -13,6 +13,7 @@ from yixintong.collect.hubei import (
     HubeiApiError,
     StopRequested,
     fetch_source_page,
+    normalize_notice_url,
 )
 from yixintong.core.config import AppConfig
 from yixintong.core.db import (
@@ -64,23 +65,35 @@ def _sync_source(
     code = source["code"]
     parser = PARSERS[code]
     delay = max(0, int(config.request_delay_ms)) / 1000.0
+    known_urls = {
+        normalize_notice_url(row["source_url"])
+        for row in conn.execute(
+            "SELECT source_url FROM winning_bid WHERE source_url <> ''"
+        ).fetchall()
+        if normalize_notice_url(row["source_url"])
+    }
+    effective_source = dict(source)
+    effective_source["_known_urls"] = known_urls
     if mode == "backfill":
         page_size = int(source.get("backfill_page_size", 100))
         keywords: list[str | None] = list(source.get("backfill_keywords") or [])
         if not keywords:
             keywords = [None]
-        max_pages = int(max_pages_override or 200)
+        default_max = int(source.get("backfill_max_pages", 200))
+        max_pages = max(1, int(max_pages_override or default_max))
     else:
         page_size = int(source.get("incremental_page_size", 20))
         keywords = list(source.get("incremental_keywords") or [])
         if not keywords:
             keywords = [None]
-        max_pages = max(1, int(max_pages_override or config.incremental_pages))
+        default_max = int(source.get("incremental_max_pages", config.incremental_pages))
+        max_pages = max(1, int(max_pages_override or default_max))
 
     pages = 0
     fetched = 0
     matched = 0
     new_bids = 0
+    duplicates = 0
     new_hospitals = 0
     new_companies = 0
     errors: list[str] = []
@@ -103,8 +116,8 @@ def _sync_source(
             label = f"{source['short_name']}" + (f"·{keyword}" if keyword else "")
             _emit(progress, f"正在抓取 {label} 第 {page} 页…")
             try:
-                rows, _meta = fetch_source_page(
-                    source, page, page_size, keyword=keyword
+                rows, meta = fetch_source_page(
+                    effective_source, page, page_size, keyword=keyword
                 )
             except HubeiApiError as exc:
                 errors.append(str(exc))
@@ -127,6 +140,9 @@ def _sync_source(
                 except Exception as exc:  # noqa: BLE001
                     log.warning("写入中标记录失败：%s", exc)
                     continue
+                if result.get("duplicate"):
+                    duplicates += 1
+                    continue
                 if result["created"]:
                     new_bids += 1
                     new_on_page += 1
@@ -134,13 +150,19 @@ def _sync_source(
                     new_hospitals += 1
                 new_companies += int(result.get("new_companies") or 0)
             conn.commit()
+            page_new = new_on_page
             _emit(
                 progress,
-                f"{label} 第 {page} 页完成：候选 {len(rows)} 条，医院中标 {new_on_page} 条新记录",
+                f"{label} 第 {page} 页完成：候选 {len(rows)} 条，医院中标 {page_new} 条新记录",
             )
-            if len(rows) < page_size:
+            has_more = meta.get("has_more") if isinstance(meta, dict) else None
+            if has_more is None and isinstance(meta, dict) and meta.get("totalPages"):
+                has_more = page < int(meta["totalPages"])
+            if has_more is False:
                 break
-            if mode != "backfill" and new_on_page == 0:
+            if has_more is None and len(rows) < page_size:
+                break
+            if mode != "backfill" and new_on_page == 0 and source.get("stop_when_no_new", True):
                 break
             if _should_stop(stop_check):
                 raise StopRequested()
@@ -172,6 +194,7 @@ def _sync_source(
         "fetched": fetched,
         "matched": matched,
         "new_bids": new_bids,
+        "duplicates": duplicates,
         "new_hospitals": new_hospitals,
         "new_companies": new_companies,
         "error": errors[-1][:300] if errors else "",
@@ -204,6 +227,7 @@ def sync_sources(
 
         summaries: list[dict[str, Any]] = []
         total_new_bids = 0
+        total_duplicates = 0
         total_new_hospitals = 0
         total_new_companies = 0
         total_pages = 0
@@ -220,6 +244,7 @@ def sync_sources(
                 )
                 summaries.append(summary)
                 total_new_bids += summary["new_bids"]
+                total_duplicates += int(summary.get("duplicates") or 0)
                 total_new_hospitals += summary["new_hospitals"]
                 total_new_companies += summary["new_companies"]
                 total_pages += summary["pages"]
@@ -229,6 +254,7 @@ def sync_sources(
             "mode": mode,
             "sources": summaries,
             "new_bids": total_new_bids,
+            "duplicates": total_duplicates,
             "new_hospitals": total_new_hospitals,
             "new_companies": total_new_companies,
             "pages": total_pages,
@@ -237,8 +263,9 @@ def sync_sources(
         }
         _emit(
             progress,
-            f"刷新完成：新增中标 {total_new_bids} 条，新增医院 {total_new_hospitals} 家，"
-            f"新增企业 {total_new_companies} 家，共抓取 {total_pages} 页"
+            f"刷新完成：新增中标 {total_new_bids} 条，跳过重复 {total_duplicates} 条，"
+            f"新增医院 {total_new_hospitals} 家，新增企业 {total_new_companies} 家，"
+            f"共抓取 {total_pages} 页"
             + (f"；有 {len(result['errors'])} 个来源提示错误" if result["errors"] else ""),
         )
         return result

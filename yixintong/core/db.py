@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import re
 import sqlite3
 from datetime import datetime
@@ -11,7 +12,7 @@ from typing import Any
 
 from yixintong.collect.hubei import SOURCE_BY_CODE, SOURCES
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 FOLLOW_STATUSES = ("未跟进", "跟进中", "无效", "不愿接触", "跟进良好", "特别优秀")
 DEFAULT_FOLLOW_STATUS = "未跟进"
 
@@ -61,6 +62,7 @@ CREATE TABLE IF NOT EXISTS winning_bid (
     hospital_name         TEXT NOT NULL,
     city                  TEXT NOT NULL DEFAULT '',
     district              TEXT NOT NULL DEFAULT '',
+    dedupe_key            TEXT NOT NULL DEFAULT '',
     created_at            TEXT NOT NULL,
     updated_at            TEXT NOT NULL,
     UNIQUE(source_code, source_notice_id)
@@ -141,6 +143,44 @@ def ensure_schema(conn: sqlite3.Connection) -> int:
             "INSERT INTO schema_migrations(version, applied_at, note) VALUES (?, ?, ?)",
             (2, now_text(), "中标企业增加跟进分类与备注字段"),
         )
+    bid_columns = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info(winning_bid)").fetchall()
+    }
+    if "dedupe_key" not in bid_columns:
+        conn.execute(
+            "ALTER TABLE winning_bid ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''"
+        )
+    # 为历史中标记录补齐跨来源去重指纹
+    pending = conn.execute(
+        "SELECT id, hospital_name, project_name, project_code, winning_amount_yuan "
+        "FROM winning_bid WHERE dedupe_key IS NULL OR dedupe_key = ''"
+    ).fetchall()
+    for row in pending:
+        suppliers = [
+            {"name": item["company_name"]}
+            for item in conn.execute(
+                "SELECT company_name FROM winning_bid_company WHERE bid_id = ?",
+                (row["id"],),
+            ).fetchall()
+        ]
+        key = compute_dedupe_key(
+            {
+                "hospital_name": row["hospital_name"],
+                "project_name": row["project_name"],
+                "project_code": row["project_code"],
+                "winning_amount_yuan": row["winning_amount_yuan"],
+                "suppliers": suppliers,
+            }
+        )
+        conn.execute("UPDATE winning_bid SET dedupe_key = ? WHERE id = ?", (key, row["id"]))
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bid_dedupe_key ON winning_bid(dedupe_key)"
+    )
+    if 3 not in applied:
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at, note) VALUES (?, ?, ?)",
+            (3, now_text(), "中标记录增加跨来源去重指纹，避免多来源重复收录"),
+        )
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
     ensure_source_rows(conn)
@@ -161,6 +201,36 @@ def ensure_source_rows(conn: sqlite3.Connection) -> None:
 def normalize_name(name: str) -> str:
     text = re.sub(r"\s+", "", str(name or ""))
     return text.replace("（", "(").replace("）", ")").replace("：", ":")
+
+
+def _dedupe_text(value: Any) -> str:
+    text = str(value or "").lower()
+    text = re.sub(r"\s+", "", text)
+    return re.sub(r"[（）()\[\]【】《》〈〉「」『』,，.。;；:：\-—_/\\|·、\"'“”‘’]", "", text)
+
+
+def compute_dedupe_key(parsed: dict[str, Any]) -> str:
+    """生成跨来源去重指纹：医院 + 项目 + 中标企业 + 金额。
+
+    同一中标结果可能同时在政府采购网、公共资源交易平台、合同公告等渠道出现；
+    这些字段归一化后一致即视为同一条中标信息，避免重复入库。
+    """
+    hospital = _dedupe_text(parsed.get("hospital_name"))
+    project = _dedupe_text(parsed.get("project_name"))
+    code = _dedupe_text(parsed.get("project_code"))
+    suppliers = sorted(
+        {
+            _dedupe_text(item.get("name"))
+            for item in (parsed.get("suppliers") or [])
+            if _dedupe_text(item.get("name"))
+        }
+    )
+    amount = parsed.get("winning_amount_yuan")
+    amount_text = f"{round(float(amount), 2):.2f}" if amount is not None else ""
+    identity = "|".join(
+        [hospital, project or code, ",".join(suppliers), amount_text]
+    )
+    return hashlib.sha1(identity.encode("utf-8")).hexdigest()
 
 
 def _like(value: str) -> str:
@@ -244,6 +314,26 @@ def upsert_winning_bid(conn: sqlite3.Connection, parsed: dict[str, Any]) -> dict
     """写入一条中标记录及其医院/企业关联，返回统计信息。"""
     source = SOURCE_BY_CODE.get(parsed["source_code"], {})
     stamp = now_text()
+    dedupe_key = parsed.get("dedupe_key") or compute_dedupe_key(parsed)
+    existing_same = conn.execute(
+        "SELECT id, hospital_id FROM winning_bid WHERE source_code = ? AND source_notice_id = ?",
+        (parsed["source_code"], parsed["source_notice_id"]),
+    ).fetchone()
+    if not existing_same and dedupe_key:
+        duplicate = conn.execute(
+            "SELECT id FROM winning_bid WHERE dedupe_key = ? AND dedupe_key != '' "
+            "AND NOT (source_code = ? AND source_notice_id = ?) LIMIT 1",
+            (dedupe_key, parsed["source_code"], parsed["source_notice_id"]),
+        ).fetchone()
+        if duplicate:
+            return {
+                "bid_id": int(duplicate["id"]),
+                "created": False,
+                "duplicate": True,
+                "new_hospital": False,
+                "old_hospital_id": None,
+                "new_companies": 0,
+            }
     hospital_id, new_hospital = upsert_hospital(
         conn,
         parsed["hospital_name"],
@@ -251,18 +341,15 @@ def upsert_winning_bid(conn: sqlite3.Connection, parsed: dict[str, Any]) -> dict
         district=parsed.get("district", ""),
         address=parsed.get("hospital_address", ""),
     )
-    existing = conn.execute(
-        "SELECT id, hospital_id FROM winning_bid WHERE source_code = ? AND source_notice_id = ?",
-        (parsed["source_code"], parsed["source_notice_id"]),
-    ).fetchone()
+    existing = existing_same
     if existing:
         bid_id = int(existing["id"])
         old_hospital_id = int(existing["hospital_id"])
         conn.execute(
             "UPDATE winning_bid SET source_name=?, source_url=?, announcement_title=?, "
             "project_name=?, project_code=?, publish_date=?, winning_amount_text=?, "
-            "winning_amount_yuan=?, hospital_id=?, hospital_name=?, city=?, district=?, updated_at=? "
-            "WHERE id=?",
+            "winning_amount_yuan=?, hospital_id=?, hospital_name=?, city=?, district=?, "
+            "dedupe_key=?, updated_at=? WHERE id=?",
             (
                 source.get("name", ""),
                 parsed.get("source_url", ""),
@@ -276,6 +363,7 @@ def upsert_winning_bid(conn: sqlite3.Connection, parsed: dict[str, Any]) -> dict
                 parsed["hospital_name"],
                 parsed.get("city", ""),
                 parsed.get("district", ""),
+                dedupe_key,
                 stamp,
                 bid_id,
             ),
@@ -286,8 +374,9 @@ def upsert_winning_bid(conn: sqlite3.Connection, parsed: dict[str, Any]) -> dict
         cursor = conn.execute(
             "INSERT INTO winning_bid(source_code, source_notice_id, source_name, source_url, "
             "announcement_title, project_name, project_code, publish_date, winning_amount_text, "
-            "winning_amount_yuan, hospital_id, hospital_name, city, district, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "winning_amount_yuan, hospital_id, hospital_name, city, district, dedupe_key, "
+            "created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 parsed["source_code"],
                 parsed["source_notice_id"],
@@ -303,6 +392,7 @@ def upsert_winning_bid(conn: sqlite3.Connection, parsed: dict[str, Any]) -> dict
                 parsed["hospital_name"],
                 parsed.get("city", ""),
                 parsed.get("district", ""),
+                dedupe_key,
                 stamp,
                 stamp,
             ),
@@ -338,6 +428,7 @@ def upsert_winning_bid(conn: sqlite3.Connection, parsed: dict[str, Any]) -> dict
     return {
         "bid_id": bid_id,
         "created": created,
+        "duplicate": False,
         "new_hospital": new_hospital,
         "old_hospital_id": int(existing["hospital_id"]) if existing else None,
         "new_companies": new_companies,
@@ -959,6 +1050,7 @@ __all__ = [
     "FOLLOW_STATUSES",
     "SCHEMA_VERSION",
     "company_status_counts",
+    "compute_dedupe_key",
     "connect",
     "count_bids",
     "count_companies",

@@ -1,11 +1,14 @@
-"""湖北省公立医院中标记录采集：湖北省公共资源交易平台公开接口。
+"""湖北省公立医院中标记录采集：多个公开渠道统一解析与去重。
 
 数据来源（均无需登录、公开访问）：
-1. 政府采购中标（成交）结果公告：``/jyxxAjax/zfcg/zbjggs``
-2. 工程建设中标结果公告：``/jyxxAjax/jsgcZbjggs``
+1. 中国湖北政府采购网中标（成交）结果公告：官方检索页 + 公告详情页
+2. 湖北公共资源交易平台政府采购中标（成交）结果：``/jyxxAjax/zfcg/zbjggs``
+3. 湖北公共资源交易平台政府采购合同公告：``/jyxxAjax/zfcg/cghts``
+4. 湖北公共资源交易平台工程建设中标结果：``/jyxxAjax/jsgcZbjggs``
 
 只保留公立医院作为采购人/招标人的中标记录，并提取医院、中标项目、
 中标金额、中标企业等核心字段，不保存公告全文、附件等无关内容。
+跨来源重复公告通过项目/医院/企业/金额指纹自动去重。
 """
 
 from __future__ import annotations
@@ -13,6 +16,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import socket
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +30,9 @@ from bs4 import BeautifulSoup
 log = logging.getLogger(__name__)
 
 BASE_URL = "https://www.hbggzyfwpt.cn"
+CCGP_HUBEI_BASE = "https://www.ccgp-hubei.gov.cn:9040"
+CCGP_HUBEI_SEARCH = CCGP_HUBEI_BASE + "/quSer/search"
+CCGP_HUBEI_SITE = "http://www.ccgp-hubei.gov.cn/"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -35,8 +44,10 @@ SOURCES: list[dict[str, Any]] = [
         "name": "湖北公共资源交易平台 · 政府采购中标(成交)结果",
         "short_name": "政府采购结果",
         "category": "政府采购",
+        "fetch_method": "公开结果接口",
         "url": BASE_URL + "/",
         "api_path": "/jyxxAjax/zfcg/zbjggs",
+        "list_key": "jsgcZbjggsList",
         "description": "湖北省公共资源交易平台公开的政府采购中标/成交结果公告，覆盖全省公立医院货物、服务、信息化等采购。",
         "title_field": "winBidBulletinTitle",
         "title_filter_param": "winBidBulletinTitle",
@@ -48,12 +59,58 @@ SOURCES: list[dict[str, Any]] = [
         "default_enabled": True,
     },
     {
+        "code": "ccgp_hubei_zb",
+        "name": "中国湖北政府采购网 · 中标(成交)结果公告",
+        "short_name": "湖北政采官网",
+        "category": "政府采购",
+        "fetch_method": "官方网站检索",
+        "url": CCGP_HUBEI_SITE,
+        "api_path": "/quSer/search",
+        "base_url": CCGP_HUBEI_BASE,
+        "fetch_type": "ccgp_hubei_search",
+        "description": "湖北省政府采购网官方检索入口的中标（成交）结果公告，补充平台转载延迟或遗漏，按项目、医院、供应商和金额自动去重。",
+        "title_field": "winBidBulletinTitle",
+        "title_filter_param": "",
+        "detail_url_template": "",
+        "incremental_keywords": ["医院", "卫生院", "妇幼", "卫生服务中心", "疗养院"],
+        "backfill_keywords": ["医院", "卫生院", "妇幼", "卫生服务中心", "疗养院"],
+        "incremental_page_size": 100,
+        "backfill_page_size": 100,
+        "incremental_max_pages": 1,
+        "backfill_max_pages": 15,
+        "stop_when_no_new": False,
+        "default_enabled": True,
+    },
+    {
+        "code": "hbggzy_cght",
+        "name": "湖北公共资源交易平台 · 政府采购合同公告",
+        "short_name": "政府采购合同",
+        "category": "政府采购",
+        "fetch_method": "合同公告接口",
+        "url": BASE_URL + "/",
+        "api_path": "/jyxxAjax/zfcg/cghts",
+        "list_key": "beans",
+        "description": "湖北省公共资源交易平台公开的政府采购合同公告，作为中标（成交）结果的补充来源；已在中标结果中出现的项目自动去重。",
+        "title_field": "contractName",
+        "title_filter_param": "",
+        "detail_url_template": BASE_URL + "/jyxx/zfcg/cghtDetail?guid={guid}",
+        "incremental_keywords": [],
+        "backfill_keywords": [],
+        "incremental_page_size": 50,
+        "backfill_page_size": 100,
+        "incremental_max_pages": 2,
+        "backfill_max_pages": 10,
+        "default_enabled": True,
+    },
+    {
         "code": "hbggzy_jsgc",
         "name": "湖北公共资源交易平台 · 工程建设中标结果",
         "short_name": "工程建设中标",
         "category": "工程建设",
+        "fetch_method": "公开结果接口",
         "url": BASE_URL + "/",
         "api_path": "/jyxxAjax/jsgcZbjggs",
+        "list_key": "jsgcZbjggsList",
         "description": "湖北省公共资源交易平台公开的工程建设中标结果公告，覆盖公立医院新建、改扩建、信息化工程等中标项目。",
         "title_field": "bulletinName",
         "title_filter_param": "bulletinName",
@@ -231,6 +288,12 @@ def direct_value(lines: list[str], labels: tuple[str, ...], *, start: int = 0, e
             value = _value_after_line(lines, idx)
             if value:
                 return value
+        # 兼容“一、项目编号”“三、项目名称”等带序号的小标题
+        stripped = re.sub(r"^[（(]?[一二三四五六七八九十0-9]+[）)、.．]\s*", "", line)
+        if stripped != line and stripped in labels:
+            value = _value_after_line(lines, idx)
+            if value:
+                return value
         kv = _split_kv(line)
         if not kv:
             continue
@@ -349,6 +412,204 @@ def extract_region(text: str, region_code: Any = "", regulator: str = "") -> tup
     return city, district
 
 
+_DNS_PATCH_LOCK = threading.Lock()
+
+
+def normalize_notice_url(value: Any) -> str:
+    """归一化公告链接，用于跨来源判断是否已收录。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    text = re.sub(r"^https?://", "", text)
+    text = re.sub(r"^www\.", "", text)
+    text = text.split("#", 1)[0].split("?", 1)[0]
+    text = re.sub(r"/{2,}", "/", text)
+    return text.rstrip("/")
+
+
+def _read_http(
+    request: urllib.request.Request,
+    *,
+    timeout: int,
+    site_name: str,
+    insecure: bool = False,
+) -> str:
+    context = None
+    if insecure:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    # 部分政务站点 IPv6 连接会先等待超时再回退 IPv4，这里优先使用 IPv4
+    with _DNS_PATCH_LOCK:
+        original_getaddrinfo = socket.getaddrinfo
+
+        def ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
+            infos = original_getaddrinfo(host, port, family, type, proto, flags)
+            ipv4 = [item for item in infos if item[0] == socket.AF_INET]
+            return ipv4 or infos
+
+        socket.getaddrinfo = ipv4_first
+        try:
+            with urllib.request.urlopen(
+                request, timeout=timeout, context=context
+            ) as response:
+                return response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429):
+                raise HubeiApiError(
+                    f"{site_name}暂时拒绝访问（HTTP {exc.code}），请稍后再试。"
+                ) from exc
+            raise HubeiApiError(f"{site_name}请求失败（HTTP {exc.code}）。") from exc
+        except urllib.error.URLError as exc:
+            raise HubeiApiError(f"无法连接{site_name}：{exc.reason}") from exc
+        except TimeoutError as exc:
+            raise HubeiApiError(f"{site_name}请求超时，请稍后重试。") from exc
+        finally:
+            socket.getaddrinfo = original_getaddrinfo
+
+
+def _ccgp_search_items(html: str) -> list[dict[str, str]]:
+    """解析中国湖北政府采购网检索结果列表。"""
+    soup = BeautifulSoup(html or "", "lxml")
+    items: list[dict[str, str]] = []
+    for li in soup.select("li.serach-page-results-item"):
+        link = li.select_one(".title a") or li.find("a", href=True)
+        if link is None:
+            continue
+        href = clean_text(link.get("href"))
+        title = clean_text(link.get_text("", strip=True))
+        time_node = li.select_one(".time")
+        publish_date = extract_date(time_node.get_text(" ", strip=True)) if time_node else ""
+        notice_type = ""
+        buyer = ""
+        for col in li.select(".type-col"):
+            text = clean_text(col.get_text(" ", strip=True))
+            if "公告类型" in text:
+                notice_type = re.sub(r"^.*?[：:]", "", text).strip()
+            elif "采购人" in text:
+                buyer = re.sub(r"^.*?[：:]", "", text).strip()
+        items.append(
+            {
+                "href": href,
+                "title": title,
+                "publish_date": publish_date,
+                "notice_type": notice_type,
+                "buyer": buyer,
+            }
+        )
+    return items
+
+
+def _fetch_ccgp_hubei_search_page(
+    source: dict[str, Any],
+    page: int,
+    page_size: int,
+    *,
+    keyword: str | None,
+    timeout: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    params = {
+        "queryInfo.begin": "",
+        "queryInfo.city": "湖北省",
+        "queryInfo.district": "全省",
+        "queryInfo.end": "",
+        "queryInfo.key": keyword or "医院",
+        "queryInfo.type": "xmgg",
+        "queryInfo.pageNo": str(max(1, page)),
+        "queryInfo.pageSize": str(max(1, page_size)),
+    }
+    search_url = CCGP_HUBEI_SEARCH + "?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        search_url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": CCGP_HUBEI_SITE,
+        },
+        method="GET",
+    )
+    html = _read_http(
+        request,
+        timeout=max(timeout, 30),
+        site_name="中国湖北政府采购网",
+        insecure=True,
+    )
+    search_items = _ccgp_search_items(html)
+    total_match = re.search(r'name="queryInfo\.pageTotle"[^>]*value="(\d+)"', html)
+    total_pages = int(total_match.group(1)) if total_match else 0
+    has_more = page < total_pages if total_pages else len(search_items) >= page_size
+
+    rows: list[dict[str, Any]] = []
+    known_urls = {
+        normalize_notice_url(item)
+        for item in (source.get("_known_urls") or set())
+        if normalize_notice_url(item)
+    }
+    skipped_known = 0
+    for item in search_items:
+        notice_type = item["notice_type"]
+        is_winning = (
+            ("中标" in notice_type or "成交结果" in notice_type)
+            and "候选人" not in notice_type
+            and "更正" not in notice_type
+            and "终止" not in notice_type
+            and "废标" not in notice_type
+        )
+        if not is_winning:
+            continue
+        buyer = item["buyer"]
+        if buyer and not is_target_hospital(buyer):
+            continue
+        detail_url = item["href"]
+        if not detail_url:
+            continue
+        normalized_url = normalize_notice_url(detail_url)
+        if normalized_url in known_urls:
+            skipped_known += 1
+            continue
+        try:
+            detail_request = urllib.request.Request(
+                detail_url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept-Language": "zh-CN,zh;q=0.9",
+                    "Referer": search_url,
+                },
+                method="GET",
+            )
+            detail_html = _read_http(
+                detail_request,
+                timeout=max(timeout, 30),
+                site_name="中国湖北政府采购网",
+                insecure=True,
+            )
+        except HubeiApiError as exc:
+            log.warning("抓取湖北政采公告详情失败 %s：%s", detail_url, exc)
+            continue
+        id_match = re.search(r"notice_([0-9A-Za-z]+)\.html", detail_url)
+        notice_id = id_match.group(1) if id_match else re.sub(r"\W+", "", detail_url)[-32:]
+        known_urls.add(normalized_url)
+        rows.append(
+            {
+                "_source_code": "ccgp_hubei_zb",
+                "guid": notice_id,
+                "winBidBulletinTitle": item["title"],
+                "winBidBulletinStartTime": item["publish_date"],
+                "winBidBulletinContent": detail_html,
+                "url": detail_url,
+                "regionCode": "",
+            }
+        )
+    return rows, {
+        "currentPage": page,
+        "totalPages": total_pages,
+        "has_more": has_more,
+        "search_items": len(search_items),
+        "skipped_known": skipped_known,
+    }
+
+
 def fetch_source_page(
     source: dict[str, Any],
     page: int,
@@ -357,7 +618,12 @@ def fetch_source_page(
     keyword: str | None = None,
     timeout: int = 25,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    url = BASE_URL + source["api_path"]
+    if source.get("fetch_type") == "ccgp_hubei_search":
+        return _fetch_ccgp_hubei_search_page(
+            source, page, page_size, keyword=keyword, timeout=timeout
+        )
+    base_url = str(source.get("base_url") or BASE_URL)
+    url = base_url + source["api_path"]
     payload: dict[str, str] = {
         "pageSize": str(page_size),
         "currentPage": str(max(1, page)),
@@ -374,23 +640,11 @@ def fetch_source_page(
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             "X-Requested-With": "XMLHttpRequest",
-            "Referer": BASE_URL + "/",
+            "Referer": base_url + "/",
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        if exc.code in (403, 429):
-            raise HubeiApiError(
-                "湖北公共资源交易平台暂时拒绝访问（HTTP %s），请稍后再试。" % exc.code
-            ) from exc
-        raise HubeiApiError(f"湖北公共资源交易平台请求失败（HTTP {exc.code}）。") from exc
-    except urllib.error.URLError as exc:
-        raise HubeiApiError(f"无法连接湖北公共资源交易平台：{exc.reason}") from exc
-    except TimeoutError as exc:
-        raise HubeiApiError("湖北公共资源交易平台请求超时，请稍后重试。") from exc
+    raw = _read_http(request, timeout=timeout, site_name="湖北公共资源交易平台")
     if not raw.strip():
         raise HubeiApiError("湖北公共资源交易平台返回空内容。")
     try:
@@ -399,7 +653,7 @@ def fetch_source_page(
         raise HubeiApiError("湖北公共资源交易平台返回内容格式异常。") from exc
     if not isinstance(data, dict):
         raise HubeiApiError("湖北公共资源交易平台返回格式异常。")
-    rows = data.get("jsgcZbjggsList")
+    rows = data.get(str(source.get("list_key") or "jsgcZbjggsList"))
     if not isinstance(rows, list):
         rows = []
     return rows, data
@@ -512,11 +766,12 @@ def parse_zfcg_record(row: dict[str, Any]) -> dict[str, Any] | None:
     )
     region_text = " ".join(part for part in (buyer, buyer_address, regulator, title) if part)
     city, district = extract_region(region_text, row.get("regionCode"), regulator)
+    source_code = clean_text(row.get("_source_code")) or "hbggzy_zfcg"
     source_url = clean_text(row.get("url")) or clean_text(row.get("winBidBulletinUrl"))
-    if not source_url:
-        source_url = SOURCE_BY_CODE["hbggzy_zfcg"]["detail_url_template"].format(guid=guid)
+    if not source_url and source_code in SOURCE_BY_CODE:
+        source_url = SOURCE_BY_CODE[source_code].get("detail_url_template", "").format(guid=guid)
     return {
-        "source_code": "hbggzy_zfcg",
+        "source_code": source_code,
         "source_notice_id": guid,
         "source_url": source_url,
         "announcement_title": title,
@@ -598,8 +853,67 @@ def parse_jsgc_record(row: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def parse_cght_record(row: dict[str, Any]) -> dict[str, Any] | None:
+    """解析政府采购合同公告（作为中标结果补充来源）；非公立医院返回 None。"""
+    if not isinstance(row, dict):
+        return None
+    guid = clean_text(row.get("guid"))
+    buyer = clean_text(row.get("purchasername"))
+    supplier_name = clean_text(row.get("supplierName"))
+    if not guid or not buyer or not supplier_name:
+        return None
+    if not is_target_hospital(buyer):
+        return None
+    title = clean_text(row.get("contractName")) or clean_text(row.get("purchaseprojectname"))
+    project_name = (
+        clean_text(row.get("purchaseprojectname"))
+        or clean_text(row.get("contractName"))
+        or title
+    )
+    project_code = clean_text(row.get("purchaseprojectcode"))
+    amount_raw = clean_text(row.get("contractAmount"))
+    amount_yuan: float | None = None
+    amount_text = ""
+    if amount_raw:
+        unit = "万元" if clean_text(row.get("priceUnit")) == "2" else "元"
+        amount_yuan, amount_text = parse_amount_value(f"{amount_raw} {unit}")
+    publish_date = extract_date(row.get("signingTime"))
+    second_area = clean_text(row.get("secondAreaName"))
+    region_text = " ".join(
+        part for part in (buyer, project_name, title, second_area) if part
+    )
+    city, district = extract_region(region_text, "", second_area)
+    source_url = clean_text(row.get("url"))
+    if not source_url:
+        source_url = SOURCE_BY_CODE["hbggzy_cght"]["detail_url_template"].format(guid=guid)
+    return {
+        "source_code": "hbggzy_cght",
+        "source_notice_id": guid,
+        "source_url": source_url,
+        "announcement_title": title or project_name,
+        "project_name": project_name,
+        "project_code": project_code,
+        "publish_date": publish_date,
+        "winning_amount_text": amount_text,
+        "winning_amount_yuan": amount_yuan,
+        "hospital_name": buyer,
+        "hospital_address": "",
+        "city": city,
+        "district": district,
+        "suppliers": [
+            {
+                "name": supplier_name,
+                "address": "",
+                "credit_code": clean_text(row.get("suppliercode")),
+            }
+        ],
+    }
+
+
 PARSERS: dict[str, Callable[[dict[str, Any]], dict[str, Any] | None]] = {
     "hbggzy_zfcg": parse_zfcg_record,
+    "ccgp_hubei_zb": parse_zfcg_record,
+    "hbggzy_cght": parse_cght_record,
     "hbggzy_jsgc": parse_jsgc_record,
 }
 
@@ -619,7 +933,9 @@ __all__ = [
     "fetch_source_page",
     "html_to_lines",
     "is_target_hospital",
+    "normalize_notice_url",
     "parse_amount_value",
+    "parse_cght_record",
     "parse_jsgc_record",
     "parse_zfcg_record",
     "section_value",

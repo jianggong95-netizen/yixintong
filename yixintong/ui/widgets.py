@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QPushButton,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
@@ -179,6 +180,72 @@ class DataTable(QTableWidget):
         return item.data(Qt.UserRole)
 
 
+class NumberStepper(QWidget):
+    """简洁的加减步进器，替代原生 QSpinBox 的上下箭头。"""
+
+    valueChanged = Signal(int)
+
+    def __init__(
+        self,
+        *,
+        minimum: int = 0,
+        maximum: int = 100,
+        value: int = 0,
+        step: int = 1,
+        suffix: str = "",
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self._minimum = int(minimum)
+        self._maximum = int(maximum)
+        self._step = max(1, int(step))
+        self._suffix = suffix
+        self._value = max(self._minimum, min(self._maximum, int(value)))
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.minus_btn = QPushButton("-")
+        self.minus_btn.setObjectName("StepperButton")
+        self.minus_btn.setFixedSize(30, 32)
+        self.minus_btn.setToolTip("减少")
+        self.minus_btn.clicked.connect(lambda: self.setValue(self._value - self._step))
+        layout.addWidget(self.minus_btn)
+        self.value_label = QLabel()
+        self.value_label.setObjectName("StepperValue")
+        self.value_label.setAlignment(Qt.AlignCenter)
+        self.value_label.setFixedHeight(32)
+        self.value_label.setMinimumWidth(72)
+        layout.addWidget(self.value_label)
+        self.plus_btn = QPushButton("+")
+        self.plus_btn.setObjectName("StepperButton")
+        self.plus_btn.setFixedSize(30, 32)
+        self.plus_btn.setToolTip("增加")
+        self.plus_btn.clicked.connect(lambda: self.setValue(self._value + self._step))
+        layout.addWidget(self.plus_btn)
+        self.setFixedHeight(32)
+        self._sync_button_state()
+        self.value_label.setText(f"{self._value}{self._suffix}")
+
+    def value(self) -> int:
+        return self._value
+
+    def setValue(self, value: int, *, emit: bool = True) -> None:
+        new_value = max(self._minimum, min(self._maximum, int(value)))
+        self._sync_button_state()
+        if new_value == self._value:
+            self.value_label.setText(f"{new_value}{self._suffix}")
+            return
+        self._value = new_value
+        self.value_label.setText(f"{self._value}{self._suffix}")
+        self._sync_button_state()
+        if emit:
+            self.valueChanged.emit(self._value)
+
+    def _sync_button_state(self) -> None:
+        self.minus_btn.setEnabled(self._value > self._minimum)
+        self.plus_btn.setEnabled(self._value < self._maximum)
+
+
 def format_amount(yuan: Any) -> str:
     """把金额（元）格式化为易读文本。"""
     if yuan in (None, ""):
@@ -201,6 +268,7 @@ __all__ = [
     "Card",
     "DataTable",
     "MetricCard",
+    "NumberStepper",
     "PageHeader",
     "badge",
     "current_theme",

@@ -82,6 +82,97 @@ def test_bundled_seed_database_has_records(tmp_path):
         connection.close()
 
 
+def test_cross_source_duplicate_is_skipped(conn):
+    first = hubei.parse_zfcg_record(_sample_zfcg_row())
+    result = db.upsert_winning_bid(conn, first)
+    assert result["created"] is True and result["duplicate"] is False
+    duplicate = dict(first)
+    duplicate.update(
+        {
+            "source_code": "ccgp_hubei_zb",
+            "source_notice_id": "ccgp-notice-001",
+            "source_url": "http://www.ccgp-hubei.gov.cn/notice/202612/notice_x.html",
+        }
+    )
+    result2 = db.upsert_winning_bid(conn, duplicate)
+    assert result2["created"] is False and result2["duplicate"] is True
+    assert db.count_bids(conn) == 1
+    # 原始来源 + 公告编号再次写入属于更新，而不是重复
+    result3 = db.upsert_winning_bid(conn, first)
+    assert result3["created"] is False and result3["duplicate"] is False
+    assert db.count_bids(conn) == 1
+    # 金额不同视为不同中标结果
+    changed = dict(duplicate)
+    changed["source_notice_id"] = "ccgp-notice-002"
+    changed["winning_amount_yuan"] = 1234567.89
+    result4 = db.upsert_winning_bid(conn, changed)
+    assert result4["created"] is True
+    assert db.count_bids(conn) == 2
+
+
+def test_parse_cght_hospital_contract():
+    row = {
+        "guid": "contract-guid-001",
+        "purchasername": "广水市第一人民医院",
+        "supplierName": "湖北景同医疗器械有限公司",
+        "contractAmount": 133.79,
+        "priceUnit": "2",
+        "signingTime": "2026-11-05",
+        "purchaseprojectcode": "HBZC-2026-001",
+        "purchaseprojectname": "广水市第一人民医院医疗设备采购项目",
+        "contractName": "广水市第一人民医院医疗设备采购合同",
+        "suppliercode": "91420000TESTCODE",
+        "url": "http://www.ccgp-hubei.gov.cn/contract/202611/contract_x.html",
+    }
+    parsed = hubei.parse_cght_record(row)
+    assert parsed is not None
+    assert parsed["source_code"] == "hbggzy_cght"
+    assert parsed["hospital_name"] == "广水市第一人民医院"
+    assert parsed["winning_amount_yuan"] == 1337900.0
+    assert parsed["suppliers"][0]["name"] == "湖北景同医疗器械有限公司"
+    assert parsed["suppliers"][0]["credit_code"] == "91420000TESTCODE"
+    assert parsed["city"] == "随州市" and parsed["district"] == "广水市"
+    row["purchasername"] = "湖北职业技术学院"
+    assert hubei.parse_cght_record(row) is None
+
+
+def test_parse_ccgp_hubei_detail_html():
+    html = """
+    <html><body>
+    <div class="content">
+      <h1>恩施市中心医院2026年行业应用软件采购项目成交结果公告</h1>
+      <p>发布日期：2026-12-18 18:51</p>
+      <p>项目监管地：恩施市</p>
+      <p>一、项目编号</p><p>HCZBES-261095</p>
+      <p>三、项目名称</p><p>恩施市中心医院2026年行业应用软件采购项目</p>
+      <p>四、中标（成交）信息</p>
+      <p>供应商名称：</p><p>南京医药恩施州有限公司</p>
+      <p>供应商地址：</p><p>湖北省恩施市金子坝街道办事处金马路520号</p>
+      <p>中标（成交）金额：</p><p>11.860000</p><p>(万元)</p>
+      <p>1、采购人信息</p>
+      <p>名    称：</p><p>恩施市中心医院</p>
+      <p>地    址：</p><p>恩施市航空大道234号</p>
+    </div></body></html>
+    """
+    row = {
+        "_source_code": "ccgp_hubei_zb",
+        "guid": "notice_8b162cc223309e93349683134291a06b",
+        "winBidBulletinTitle": "恩施市中心医院2026年行业应用软件采购项目成交结果公告",
+        "winBidBulletinStartTime": "2026-12-18",
+        "winBidBulletinContent": html,
+        "url": "http://www.ccgp-hubei.gov.cn/notice/202612/notice_8b162cc223309e93349683134291a06b.html",
+    }
+    parsed = hubei.parse_zfcg_record(row)
+    assert parsed is not None
+    assert parsed["source_code"] == "ccgp_hubei_zb"
+    assert parsed["hospital_name"] == "恩施市中心医院"
+    assert parsed["project_code"] == "HCZBES-261095"
+    assert parsed["project_name"] == "恩施市中心医院2026年行业应用软件采购项目"
+    assert parsed["winning_amount_yuan"] == 118600.0
+    assert parsed["suppliers"][0]["name"] == "南京医药恩施州有限公司"
+    assert parsed["city"] == "恩施土家族苗族自治州" and parsed["district"] == "恩施市"
+
+
 def test_parse_zfcg_hospital_record():
     item = hubei.parse_zfcg_record(_sample_zfcg_row())
     assert item is not None
@@ -278,14 +369,18 @@ def test_schema_migrates_old_company_table(tmp_path):
     connection = db.connect(old_file)
     try:
         version = db.ensure_schema(connection)
-        assert version == 2
+        assert version == 3
         row = connection.execute("SELECT * FROM company WHERE name = '老企业'").fetchone()
         assert row["follow_status"] == "未跟进"
         assert row["remark"] == ""
         migrations = {
             int(r["version"]) for r in connection.execute("SELECT version FROM schema_migrations")
         }
-        assert {1, 2}.issubset(migrations)
+        assert {1, 2, 3}.issubset(migrations)
+        bid_columns = {
+            r["name"] for r in connection.execute("PRAGMA table_info(winning_bid)")
+        }
+        assert "dedupe_key" in bid_columns
     finally:
         connection.close()
 

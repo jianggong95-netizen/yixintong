@@ -355,6 +355,38 @@ QCheckBox {{
     spacing: 6px;
     color: {c['text_sub']};
 }}
+QPushButton#StepperButton {{
+    background: {c['card_alt']};
+    border: 1px solid {c['border_strong']};
+    border-radius: 8px;
+    padding: 0;
+    min-height: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: {c['text_sub']};
+}}
+QPushButton#StepperButton:hover {{
+    border-color: {c['primary']};
+    color: {c['primary']};
+    background: {c['info_bg']};
+}}
+QPushButton#StepperButton:pressed {{
+    background: {c['select_bg']};
+}}
+QPushButton#StepperButton:disabled {{
+    color: {c['text_muted']};
+    border-color: {c['border']};
+    background: {c['card_alt']};
+}}
+QLabel#StepperValue {{
+    background: {c['card']};
+    border: 1px solid {c['border_strong']};
+    border-radius: 8px;
+    color: {c['text']};
+    font-weight: 600;
+    min-height: 0;
+    padding: 0 4px;
+}}
 
 /* ---------- 表格 ---------- */
 QTableWidget, QTableView {{
