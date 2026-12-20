@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行数据
+YiXinTongData/
+logs/
+backups/
+*.db-wal
+*.db-shm
+
+# 构建
+build/
+dist/
+
+# IDE / 系统
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini
+
+# 内置初始数据库需要入库
+!assets/yixintong_seed.db
