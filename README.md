@@ -1,6 +1,11 @@
 # 医信通 YiXinTong
 
-湖北省公立医院中标记录数据库（Windows 桌面版，Python + PySide6 + SQLite）。
+**湖北省公立医院中标记录数据库**（Windows 桌面版，Python + PySide6 + SQLite）。
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v1.2.0-blue.svg)](../../releases)
+
+> 开源协议：**MIT** · 当前版本：**v1.2.0** · 支持 Windows 10/11
 
 ## 产品定位
 
@@ -42,6 +47,44 @@
   医院管理公司、行政机关等不会误收录。
 - 不保存公告全文与附件，不绕过验证码、登录、访问控制或付费墙。
 
+## 下载与安装
+
+- 前往本仓库 **Releases** 页面下载最新 `YiXinTong.exe`（Windows 64 位单文件）。
+- 双击即可运行，无需安装 Python、数据库或额外运行库。
+- 首次启动会自动释放内置的医院与中标基础数据库，之后每次刷新只做增量更新。
+- 使用数据目录：`%APPDATA%\YiXinTongData\`。
+
+## 本地运行
+
+```bash
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+python run_yixintong.py
+```
+
+自检（只初始化数据库并退出）：
+
+```bash
+python run_yixintong.py --selftest
+```
+
+## 测试
+
+```bash
+$env:QT_QPA_PLATFORM = "offscreen"
+.venv\Scripts\python -m pytest -q tests\test_yixintong.py
+```
+
+## 打包
+
+```bash
+pyinstaller --noconfirm YiXinTong.spec
+```
+
+产物为 `dist/YiXinTong.exe` 单文件，内置初始数据库（`assets/yixintong_seed.db`），
+复制到任意 Windows 10/11 电脑即可运行；首次启动会把内置数据库释放到
+`%APPDATA%\YiXinTongData\database\yixintong.db`，已有数据不会被覆盖。
+
 ## 目录结构
 
 ```
@@ -60,30 +103,6 @@ yixintong/
 └─ ui/                     # 主窗口、页面、组件、主题、公众号二维码
 ```
 
-## 本地运行
-
-```bash
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-python run_yixintong.py
-```
-
-自检（只初始化数据库并退出）：
-
-```bash
-python run_yixintong.py --selftest
-```
-
-## 打包
-
-```bash
-pyinstaller --noconfirm YiXinTong.spec
-```
-
-产物为 `dist/YiXinTong.exe` 单文件，内置初始数据库（`assets/yixintong_seed.db`），
-复制到任意 Windows 10/11 电脑即可运行；首次启动会把内置数据库释放到
-`%APPDATA%\YiXinTongData\database\yixintong.db`，已有数据不会被覆盖。
-
 ## 数据目录
 
 | 内容 | 路径 |
@@ -92,11 +111,22 @@ pyinstaller --noconfirm YiXinTong.spec
 | 配置 | `%APPDATA%\YiXinTongData\config.json` |
 | 日志 | `%APPDATA%\YiXinTongData\logs\yixintong.log` |
 
-## 关注公众号
+迁移或备份：关闭软件 → 复制整个 `YiXinTongData` 目录即可。
 
-微信扫码关注「姜工的AI小助手」，获取版本更新与使用技巧（二维码见软件内「查看公众号二维码」）。
+## 开源协议
+
+本项目基于 **MIT License** 开源，你可以自由使用、复制、修改、合并、发布、分发、再许可和/或销售本软件的副本，
+但需在副本中保留版权声明与许可声明。完整条款见 [LICENSE](LICENSE)。
+
+```
+Copyright (c) 2026 jianggong95-netizen
+```
 
 ## 免责声明
 
 本软件仅归档公开发布的中标公告信息，用于个人检索与研究；数据版权归原发布方所有。
 请遵守目标网站的服务条款与相关法律法规，合理控制抓取频率。
+
+## 关注公众号
+
+微信扫码关注「姜工的AI小助手」，获取版本更新与使用技巧（二维码见软件内「查看公众号二维码」）。
